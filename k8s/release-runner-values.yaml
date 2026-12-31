@@ -1,0 +1,20 @@
+# Runner for the image build and deploy. Protected branches only, so an agent's
+# branch can never use its ECR role.
+gitlabUrl: https://GITLAB_HOST
+concurrent: 1
+checkInterval: 5
+rbac: {create: true}
+serviceAccount: {create: true}
+runners:
+  secret: runner-token
+  config: |
+    [[runners]]
+      executor = "kubernetes"
+      [runners.kubernetes]
+        namespace = "{{.Release.Namespace}}"
+        service_account = "release"
+        image = "alpine:3"
+        poll_timeout = 600
+        cpu_request = "1"
+        memory_request = "4Gi"
+        memory_limit = "8Gi"

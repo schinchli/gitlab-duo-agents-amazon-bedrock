@@ -1,0 +1,377 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Self-managed GitLab (20 RPS / 1,000 user reference size), a self-hosted GitLab
+  AI Gateway on Amazon Bedrock, and an isolated runner for agent jobs.
+
+Parameters:
+  AllowedCidr:
+    Type: String
+    Description: Your public IP as a /32. Only this range can open GitLab.
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
+  GitLabVersion:
+    Type: String
+    Default: 19.7.0
+    Description: The GitLab package and the AI Gateway image use the same version.
+  ErgoModelId:
+    Type: String
+    Default: amazon.ergo-1.0
+  ClaudeModelId:
+    Type: String
+    Default: anthropic.claude-sonnet-4-6
+  GitLabInstanceType:
+    Type: String
+    Default: c5.2xlarge
+  GatewayInstanceType:
+    Type: String
+    Default: t3.medium
+  RunnerInstanceType:
+    Type: String
+    Default: t3.large
+  UbuntuAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+
+Resources:
+  # ---------- Network ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.90.0.0/16
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Ref AWS::StackName}]
+  Internet:
+    Type: AWS::EC2::InternetGateway
+  InternetAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Internet}
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.90.0.0/24
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Ref AWS::StackName}]
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetAttachment
+    Properties: {RouteTableId: !Ref Routes, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Internet}
+  SubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref Subnet, RouteTableId: !Ref Routes}
+  GitLabIp:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetAttachment
+    Properties: {Domain: vpc}
+  GatewayIp:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetAttachment
+    Properties: {Domain: vpc}
+
+  # Machines reach each other by public hostname, so the rules use public IPs.
+  GitLabSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: GitLab web and Git over HTTPS
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: Lets Encrypt validation}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref AllowedCidr, Description: You}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Sub "${GitLabIp}/32", Description: GitLab to itself}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Sub "${GatewayIp}/32", Description: AI Gateway}
+  GitLabFromRunner:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties: {GroupId: !Ref GitLabSecurityGroup, IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Sub "${Runner.PublicIp}/32", Description: Runner}
+  GatewaySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: AI Gateway HTTPS and gRPC
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: Lets Encrypt validation}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Sub "${GitLabIp}/32", Description: GitLab HTTPS}
+        - {IpProtocol: tcp, FromPort: 8443, ToPort: 8443, CidrIp: !Sub "${GitLabIp}/32", Description: GitLab gRPC}
+  RunnerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Runner, no inbound traffic
+      VpcId: !Ref Vpc
+
+  # ---------- Secrets ----------
+  RootPassword:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: GitLab root password
+      GenerateSecretString: {PasswordLength: 32, ExcludePunctuation: true}
+  RunnerToken:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Runner token, written by the GitLab machine at first boot
+      SecretString: pending
+
+  # ---------- Roles: only the gateway can call Bedrock ----------
+  GitLabRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"]
+      Policies:
+        - PolicyName: secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref RootPassword}
+              - {Effect: Allow, Action: secretsmanager:PutSecretValue, Resource: !Ref RunnerToken}
+  GatewayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"]
+      Policies:
+        - PolicyName: bedrock-two-models
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/${ErgoModelId}"
+                  - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/${ClaudeModelId}"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.${ErgoModelId}"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.${ClaudeModelId}"
+  RunnerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"]
+      Policies:
+        - PolicyName: runner-token
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement: [{Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref RunnerToken}]
+  GitLabProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref GitLabRole]}
+  GatewayProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref GatewayRole]}
+  RunnerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref RunnerRole]}
+
+  # ---------- GitLab ----------
+  GitLab:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: !Ref GitLabInstanceType
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref GitLabSecurityGroup]
+      IamInstanceProfile: !Ref GitLabProfile
+      MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 100, VolumeType: gp3, Encrypted: true}}]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-gitlab"}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            exec > /var/log/bootstrap.log 2>&1
+            set -euo pipefail
+            signal() { curl -sS -X PUT -H 'Content-Type:' --data-binary "{\"Status\":\"$1\",\"Reason\":\"$2\",\"UniqueId\":\"gitlab\",\"Data\":\"done\"}" '${Handle}'; }
+            trap 'signal FAILURE "gitlab line $LINENO, see /var/log/bootstrap.log"' ERR
+            # The Elastic IP arrives after boot. Certificates fail without it.
+            until [ "$(curl -s --max-time 5 https://checkip.amazonaws.com)" = "${GitLabIp}" ]; do sleep 5; done
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update; apt-get install -y curl jq ca-certificates
+            snap install aws-cli --classic
+            curl -fsSL https://packages.gitlab.com/install/repositories/gitlab/gitlab-ee/script.deb.sh | bash
+            GITLAB_ROOT_PASSWORD=$(/snap/bin/aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${RootPassword} --query SecretString --output text)
+            export GITLAB_ROOT_PASSWORD EXTERNAL_URL=https://${Host}
+            apt-get install -y gitlab-ee=${GitLabVersion}-ee.0 || { sleep 60; gitlab-ctl reconfigure; }
+            apt-mark hold gitlab-ee
+            unset GITLAB_ROOT_PASSWORD
+            until curl -fsS https://${Host}/users/sign_in -o /dev/null; do sleep 10; done
+            # One-day token, used once to create the runner that agent jobs need.
+            PAT=$(gitlab-rails runner "t = User.find_by_username('root').personal_access_tokens.create!(name: 'bootstrap', scopes: ['create_runner'], expires_at: 1.day.from_now); puts t.token" | tail -1)
+            TOKEN=$(curl -fsS -H "PRIVATE-TOKEN: $PAT" -d runner_type=instance_type -d tag_list=gitlab--duo -d run_untagged=true -d description=agent-runner https://${Host}/api/v4/user/runners | jq -er .token)
+            /snap/bin/aws secretsmanager put-secret-value --region ${AWS::Region} --secret-id ${RunnerToken} --secret-string "$TOKEN" > /dev/null
+            signal SUCCESS ready
+          - Host: !Join ["", ["gitlab.", !Join ["-", !Split [".", !Ref GitLabIp]], ".sslip.io"]]
+            Handle: !Ref GitLabHandle
+  GitLabIpAttachment:
+    Type: AWS::EC2::EIPAssociation
+    Properties: {AllocationId: !GetAtt GitLabIp.AllocationId, InstanceId: !Ref GitLab}
+  GitLabHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+  GitLabReady:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: GitLabIpAttachment
+    Properties: {Handle: !Ref GitLabHandle, Timeout: "2400"}
+
+  # ---------- AI Gateway ----------
+  Gateway:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: !Ref GatewayInstanceType
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref GatewaySecurityGroup]
+      IamInstanceProfile: !Ref GatewayProfile
+      # Two hops, so the container can fetch the role credentials.
+      MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 2}
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 30, VolumeType: gp3, Encrypted: true}}]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-ai-gateway"}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            exec > /var/log/bootstrap.log 2>&1
+            set -euo pipefail
+            signal() { curl -sS -X PUT -H 'Content-Type:' --data-binary "{\"Status\":\"$1\",\"Reason\":\"$2\",\"UniqueId\":\"gateway\",\"Data\":\"done\"}" '${Handle}'; }
+            trap 'signal FAILURE "gateway line $LINENO, see /var/log/bootstrap.log"' ERR
+            until [ "$(curl -s --max-time 5 https://checkip.amazonaws.com)" = "${GatewayIp}" ]; do sleep 5; done
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update; apt-get install -y docker.io docker-compose-v2 openssl
+            mkdir -p /srv/aigw; cd /srv/aigw; umask 077
+            for k in AIGW_SELF_SIGNED_JWT__SIGNING_KEY AIGW_SELF_SIGNED_JWT__VALIDATION_KEY DUO_WORKFLOW_SELF_SIGNED_JWT__SIGNING_KEY DUO_WORKFLOW_SELF_SIGNED_JWT__VALIDATION_KEY; do
+              echo "$k=\"$(openssl genrsa 2048 2>/dev/null)\"" >> .env
+            done
+            cat > Caddyfile <<'CADDY'
+            ${Host} {
+              reverse_proxy ai-gateway:5052
+            }
+            ${Host}:8443 {
+              reverse_proxy h2c://ai-gateway:50052
+            }
+            CADDY
+            cat > compose.yaml <<'COMPOSE'
+            services:
+              ai-gateway:
+                image: gitlab/model-gateway:self-hosted-v${GitLabVersion}-ee
+                restart: unless-stopped
+                env_file: .env
+                environment:
+                  AIGW_GITLAB_URL: https://${GitLabHost}
+                  AIGW_GITLAB_API_URL: https://${GitLabHost}/api/v4/
+                  DUO_WORKFLOW_AUTH__ENABLED: "true"
+                  AWS_REGION: ${AWS::Region}
+                  AWS_DEFAULT_REGION: ${AWS::Region}
+              # Ergo rejects "temperature", which the gateway always sends to a self-hosted
+              # model it files under "General". This proxy removes it. No published port.
+              litellm:
+                image: ghcr.io/berriai/litellm:v1.106.2
+                restart: unless-stopped
+                command: ["--config", "/app/config.yaml", "--port", "4000"]
+                env_file: litellm.env
+                volumes: ["./litellm.yaml:/app/config.yaml:ro"]
+              caddy:
+                image: caddy:2
+                restart: unless-stopped
+                ports: ["80:80", "443:443", "8443:8443"]
+                volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy:/data"]
+            volumes:
+              caddy:
+            COMPOSE
+            cat > litellm.yaml <<'LITELLM'
+            model_list:
+              - model_name: ergo
+                litellm_params:
+                  model: bedrock/converse/us.amazon.ergo-1.0
+                  aws_region_name: ${AWS::Region}
+                  additional_drop_params: ["temperature"]
+                  allowed_openai_params: ["tools", "tool_choice"]
+            LITELLM
+            (umask 077; echo "LITELLM_MASTER_KEY=sk-$(openssl rand -hex 24)" > litellm.env)
+            chmod 644 litellm.yaml
+            chmod 644 Caddyfile
+            docker compose pull --quiet
+            # The agent service reads GitLab's signing keys once, at start. If GitLab is
+            # not up yet it stops for good, and the health check still says healthy.
+            until curl -fsS https://${GitLabHost}/oauth/discovery/keys -o /dev/null; do sleep 10; done
+            docker compose up -d
+            for i in $(seq 60); do
+              if docker compose exec -T ai-gateway curl -fsS http://localhost:5052/monitoring/healthz && docker compose exec -T ai-gateway bash -c '</dev/tcp/localhost/50052'; then signal SUCCESS ready; exit 0; fi
+              sleep 5
+            done
+            signal FAILURE "gateway or its agent service did not start"
+          - Host: !Join ["", ["aigw.", !Join ["-", !Split [".", !Ref GatewayIp]], ".sslip.io"]]
+            GitLabHost: !Join ["", ["gitlab.", !Join ["-", !Split [".", !Ref GitLabIp]], ".sslip.io"]]
+            Handle: !Ref GatewayHandle
+  GatewayIpAttachment:
+    Type: AWS::EC2::EIPAssociation
+    Properties: {AllocationId: !GetAtt GatewayIp.AllocationId, InstanceId: !Ref Gateway}
+  GatewayHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+  GatewayReady:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: GatewayIpAttachment
+    Properties: {Handle: !Ref GatewayHandle, Timeout: "3000"}
+
+  # ---------- Runner: executes code written by agents ----------
+  Runner:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: !Ref RunnerInstanceType
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref RunnerSecurityGroup]
+      IamInstanceProfile: !Ref RunnerProfile
+      # One hop, so job containers cannot reach the machine's credentials.
+      MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 50, VolumeType: gp3, Encrypted: true}}]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-runner"}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            exec > /var/log/bootstrap.log 2>&1
+            set -euo pipefail
+            signal() { curl -sS -X PUT -H 'Content-Type:' --data-binary "{\"Status\":\"$1\",\"Reason\":\"$2\",\"UniqueId\":\"runner\",\"Data\":\"done\"}" '${Handle}'; }
+            trap 'signal FAILURE "runner line $LINENO, see /var/log/bootstrap.log"' ERR
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update; apt-get install -y docker.io curl
+            snap install aws-cli --classic
+            curl -fsSL https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh | bash
+            apt-get install -y gitlab-runner
+            TOKEN=pending
+            while [ "$TOKEN" = pending ]; do
+              sleep 10
+              TOKEN=$(/snap/bin/aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${RunnerToken} --query SecretString --output text)
+            done
+            gitlab-runner register --non-interactive --url https://${GitLabHost} --token "$TOKEN" --executor docker --docker-image ubuntu:24.04
+            signal SUCCESS ready
+          - GitLabHost: !Join ["", ["gitlab.", !Join ["-", !Split [".", !Ref GitLabIp]], ".sslip.io"]]
+            Handle: !Ref RunnerHandle
+  RunnerHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+  RunnerReady:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: [Runner, GitLabFromRunner]
+    Properties: {Handle: !Ref RunnerHandle, Timeout: "3000"}
+
+Outputs:
+  GitLabUrl:
+    Value: !Join ["", ["https://gitlab.", !Join ["-", !Split [".", !Ref GitLabIp]], ".sslip.io"]]
+  AiGatewayUrl:
+    Value: !Join ["", ["https://aigw.", !Join ["-", !Split [".", !Ref GatewayIp]], ".sslip.io"]]
+  AgentPlatformService:
+    Value: !Join ["", ["aigw.", !Join ["-", !Split [".", !Ref GatewayIp]], ".sslip.io:8443"]]
+  RootPasswordSecret:
+    Value: !Ref RootPassword
+  GitLabInstance:
+    Value: !Ref GitLab
+  GatewayInstance:
+    Value: !Ref Gateway
+  RunnerInstance:
+    Value: !Ref Runner

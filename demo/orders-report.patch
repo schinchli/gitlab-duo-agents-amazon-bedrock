@@ -1,0 +1,30 @@
+--- a/app.py
++++ b/app.py
+@@ -31,3 +31,16 @@
+     customer = request.args.get("customer", "")
+     rows = db().execute(f"SELECT id, customer, total_cents FROM orders WHERE customer = '{customer}'").fetchall()
+     return jsonify([dict(row) for row in rows])
++
++
++@app.get("/orders/report")
++def orders_report():
++    customer = request.args.get("customer", "")
++    page = int(request.args.get("page", 1))
++    size = int(request.args.get("size", 20))
++    rows = db().execute(
++        "SELECT id, total_cents FROM orders WHERE customer = ? ORDER BY id LIMIT ? OFFSET ?",
++        (customer, size, page * size),
++    ).fetchall()
++    average = sum(row["total_cents"] for row in rows) / len(rows)
++    return jsonify(orders=[dict(row) for row in rows], average_cents=average)
+--- a/test_app.py
++++ b/test_app.py
+@@ -31,3 +31,8 @@
+ 
+ def test_unknown_customer_has_no_orders(client):
+     assert client.get("/orders?customer=nobody").get_json() == []
++
++
++def test_report_shows_the_average_order(client):
++    report = client.get("/orders/report?customer=asha&page=0").get_json()
++    assert report["average_cents"] == 1075

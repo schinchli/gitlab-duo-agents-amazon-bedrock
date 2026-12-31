@@ -1,0 +1,91 @@
+stages: [test, image, deploy, dast]
+
+include:
+  - template: Jobs/SAST.gitlab-ci.yml
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+  - template: Jobs/Dependency-Scanning.gitlab-ci.yml
+  - template: DAST.gitlab-ci.yml
+
+variables:
+  GITLAB_ADVANCED_SAST_ENABLED: "true"
+  AST_ENABLE_MR_PIPELINES: "true"
+  # Tests, translations and the shop's own answer key are not product code.
+  SAST_EXCLUDED_PATHS: "test, cypress, frontend/src/assets, data/static/codefixes, rsn, vagrant"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+unit-tests:
+  stage: test
+  image: node:24
+  script:
+    - npm ci --ignore-scripts --no-audit --no-fund
+    - npm rebuild sqlite3 libxmljs2 esbuild
+    - npx tsc --noEmit
+    - npm run test:server
+
+# Only API tests that need no built frontend. The app refuses to start unless these files exist.
+api-tests:
+  extends: unit-tests
+  script:
+    - npm ci --ignore-scripts --no-audit --no-fund
+    - npm rebuild sqlite3 libxmljs2 esbuild
+    - mkdir -p build frontend/dist/frontend && touch build/server.js
+    - cd frontend/dist/frontend && touch index.html styles.css main.js polyfills.js hacking-instructor-x.js && cd ../../..
+    - node --import ./test/api/helpers/test-env.mjs --import tsx --test --test-force-exit test/api/search.test.ts test/api/track-result.test.ts
+
+.buildkit:
+  stage: image
+  tags: [release]
+  image: {name: "moby/buildkit:rootless", entrypoint: [""]}
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+    DOCKER_CONFIG: /tmp/docker
+  before_script:
+    - mkdir -p /tmp/docker /tmp/bin
+    - wget -qO /tmp/bin/docker-credential-ecr-login https://amazon-ecr-credential-helper-releases.s3.us-east-2.amazonaws.com/0.12.0/linux-amd64/docker-credential-ecr-login
+    - chmod +x /tmp/bin/docker-credential-ecr-login && export PATH=/tmp/bin:$PATH
+    - echo '{"credsStore":"ecr-login"}' > /tmp/docker/config.json
+
+build-image:
+  extends: .buildkit
+  needs: [unit-tests]
+  script:
+    - buildctl-daemonless.sh build --frontend dockerfile.v0 --local context=. --local dockerfile=. --output type=image,name=$ECR_REPOSITORY:$CI_COMMIT_SHORT_SHA,push=true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# The image agents run in. Rebuilt only when its Dockerfile changes.
+agent-image:
+  extends: .buildkit
+  needs: []
+  script:
+    - buildctl-daemonless.sh build --frontend dockerfile.v0 --local context=.gitlab/duo --local dockerfile=.gitlab/duo --output type=image,name=$ECR_REPOSITORY:agent-1,push=true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: [.gitlab/duo/Dockerfile]
+
+deploy-eks:
+  stage: deploy
+  tags: [release]
+  image: {name: "alpine/k8s:1.37.0", entrypoint: [""]}
+  needs: [build-image]
+  environment: {name: demo}
+  script:
+    - kubectl -n juice-shop set image deployment/juice-shop juice-shop=$ECR_REPOSITORY:$CI_COMMIT_SHORT_SHA
+    - kubectl -n juice-shop rollout status deployment/juice-shop --timeout=300s
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+dast:
+  stage: dast
+  needs: [deploy-eks]
+  variables:
+    DAST_WEBSITE: "http://juice-shop.juice-shop.svc.cluster.local:3000"
+    DAST_FULL_SCAN_ENABLED: "false"
+    DAST_SPIDER_MINS: "3"
+    DAST_TIMEOUT: "600"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

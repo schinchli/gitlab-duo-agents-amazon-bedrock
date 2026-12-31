@@ -1,0 +1,37 @@
+# Juice Shop is insecure on purpose. It has no public address, no Kubernetes
+# token, accepts traffic only from CI jobs, and cannot start connections.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: juice-shop, namespace: juice-shop}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: juice-shop}}
+  template:
+    metadata: {labels: {app: juice-shop}}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: juice-shop
+          image: bkimminich/juice-shop:v20.5.0 # replaced by the pipeline's own build
+          ports: [{containerPort: 3000}]
+          readinessProbe: {httpGet: {path: /, port: 3000}, periodSeconds: 5, failureThreshold: 30}
+          resources: {requests: {cpu: 200m, memory: 512Mi}, limits: {memory: 1Gi}}
+          securityContext: {allowPrivilegeEscalation: false, runAsNonRoot: true, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: juice-shop, namespace: juice-shop}
+spec:
+  selector: {app: juice-shop}
+  ports: [{port: 3000}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: ci-only, namespace: juice-shop}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ci}}}]
+      ports: [{port: 3000}]
+  egress: []

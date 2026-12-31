@@ -1,0 +1,27 @@
+# Runner for agents. Jobs run as a normal user in unprivileged pods, with no AWS
+# role and no Kubernetes token. GitLab's sandbox does not start with these settings:
+# it needs its own /proc. See "Check that the sandbox is really on" in the article.
+gitlabUrl: https://GITLAB_HOST
+concurrent: 2
+checkInterval: 5
+rbac: {create: true}
+serviceAccount: {create: true}
+runners:
+  secret: runner-token
+  config: |
+    [[runners]]
+      executor = "kubernetes"
+      environment = ["HOME=/tmp"]
+      [runners.kubernetes]
+        namespace = "{{.Release.Namespace}}"
+        image = "node:24"
+        automount_service_account_token = false
+        privileged = false
+        poll_timeout = 600
+        cpu_request = "500m"
+        memory_request = "2Gi"
+        memory_limit = "7Gi"
+        [runners.kubernetes.pod_security_context]
+          run_as_user = 1000
+          run_as_group = 1000
+          fs_group = 1000

@@ -1,0 +1,8 @@
+# Gives agents the project's dependencies, so they can run the tests they write.
+image: ECR_REPOSITORY:agent-1
+setup_script:
+  - npm ci --ignore-scripts --no-audit --no-fund
+  - npm rebuild sqlite3 libxmljs2 esbuild
+  # The API tests refuse to start unless these built files exist. Empty ones are enough.
+  - mkdir -p build frontend/dist/frontend
+  - cd frontend/dist/frontend && touch index.html styles.css main.js polyfills.js hacking-instructor-x.js && cd ../../.. && touch build/server.js

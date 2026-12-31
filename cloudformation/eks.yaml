@@ -1,0 +1,163 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  EKS cluster in the GitLab network. Runs the pipeline jobs, the scanners, the
+  agents and the application under test.
+
+Parameters:
+  AllowedCidr:
+    Type: String
+    Description: Your public IP as a /32. Only this range can open the Kubernetes API.
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Resource "Vpc" of the GitLab stack.
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Resource "Subnet" of the GitLab stack. Holds the NAT gateway.
+  GitLabSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  KubernetesVersion:
+    Type: String
+    Default: "1.37"
+  NodeInstanceType:
+    Type: String
+    Default: m5.xlarge
+
+Resources:
+  # ---------- Network: nodes are private and leave through one known address ----------
+  NatIp:
+    Type: AWS::EC2::EIP
+    Properties: {Domain: vpc}
+  Nat:
+    Type: AWS::EC2::NatGateway
+    Properties: {SubnetId: !Ref PublicSubnetId, AllocationId: !GetAtt NatIp.AllocationId}
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcId
+      CidrBlock: 10.90.16.0/20
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-a"}]
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcId
+      CidrBlock: 10.90.32.0/20
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-b"}]
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref VpcId}
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    Properties: {RouteTableId: !Ref Routes, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref Nat}
+  RoutesA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetA, RouteTableId: !Ref Routes}
+  RoutesB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetB, RouteTableId: !Ref Routes}
+  GitLabFromCluster:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties: {GroupId: !Ref GitLabSecurityGroupId, IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Sub "${NatIp}/32", Description: EKS jobs}
+
+  # ---------- Cluster ----------
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: eks.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy"]
+  Cluster:
+    Type: AWS::EKS::Cluster
+    Properties:
+      Name: !Ref AWS::StackName
+      Version: !Ref KubernetesVersion
+      RoleArn: !GetAtt ClusterRole.Arn
+      AccessConfig: {AuthenticationMode: API, BootstrapClusterCreatorAdminPermissions: true}
+      ResourcesVpcConfig:
+        SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+        EndpointPrivateAccess: true
+        EndpointPublicAccess: true
+        PublicAccessCidrs: [!Ref AllowedCidr]
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodePolicy"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKS_CNI_Policy"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly"
+  NodeTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        # One hop, so pods cannot borrow the machine's credentials.
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings: [{DeviceName: /dev/xvda, Ebs: {VolumeSize: 80, VolumeType: gp3, Encrypted: true}}]
+        TagSpecifications: [{ResourceType: instance, Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-node"}]}]
+  Nodes:
+    Type: AWS::EKS::Nodegroup
+    DependsOn: [DefaultRoute, RoutesA, RoutesB, NetworkAddon, ProxyAddon]
+    Properties:
+      ClusterName: !Ref Cluster
+      NodeRole: !GetAtt NodeRole.Arn
+      Subnets: [!Ref SubnetA, !Ref SubnetB]
+      AmiType: AL2023_x86_64_STANDARD
+      InstanceTypes: [!Ref NodeInstanceType]
+      LaunchTemplate: {Id: !Ref NodeTemplate, Version: !GetAtt NodeTemplate.LatestVersionNumber}
+      ScalingConfig: {MinSize: 2, DesiredSize: 2, MaxSize: 2}
+  NetworkAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: vpc-cni
+      # Without this, NetworkPolicy objects are accepted and silently ignored.
+      ConfigurationValues: '{"enableNetworkPolicy":"true"}'
+  ProxyAddon:
+    Type: AWS::EKS::Addon
+    Properties: {ClusterName: !Ref Cluster, AddonName: kube-proxy}
+  DnsAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: Nodes
+    Properties: {ClusterName: !Ref Cluster, AddonName: coredns}
+  PodIdentityAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: Nodes
+    Properties: {ClusterName: !Ref Cluster, AddonName: eks-pod-identity-agent}
+
+  # ---------- Image registry: only the release runner can push ----------
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${AWS::StackName}/juice-shop"
+      EmptyOnDelete: true
+  ReleaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: pods.eks.amazonaws.com}, Action: [sts:AssumeRole, sts:TagSession]}]
+      Policies:
+        - PolicyName: push-image
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: ecr:GetAuthorizationToken, Resource: "*"}
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:InitiateLayerUpload, ecr:UploadLayerPart, ecr:CompleteLayerUpload, ecr:PutImage]
+                Resource: !GetAtt Repository.Arn
+  ReleaseIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: {ClusterName: !Ref Cluster, Namespace: ci-release, ServiceAccount: release, RoleArn: !GetAtt ReleaseRole.Arn}
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+  NatAddress:
+    Value: !Ref NatIp
