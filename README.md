@@ -55,3 +55,7 @@ With only the article's commands, on stacks that were deleted afterwards:
 - `scripts/connect-models.sh` in its current form. It repeats API calls that worked one by one.
 - The interactive Session Manager step. The same checks ran as root through SSM Run Command.
 - Ergo beyond the connection check and one Developer run, which ended without a merge request
+
+## Licence
+
+[MIT](LICENSE)
