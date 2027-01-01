@@ -18,7 +18,7 @@ This is not a high availability setup. GitLab, the AI Gateway and the NAT gatewa
 
 | Path | Purpose |
 |---|---|
-| `cloudformation/gitlab-ai-gateway.yaml` | Network, GitLab, AI Gateway, Ergo proxy, first runner, roles, secrets |
+| `cloudformation/gitlab-ai-gateway.yaml` | Network, GitLab, AI Gateway with the LiteLLM proxy for Amazon Ergo, starter runner, roles, secrets |
 | `cloudformation/eks.yaml` | EKS cluster, NAT gateway, ECR repository, release role |
 | `demo/orders-api/` | The new project from Part 4 at its first commit, with both planted problems |
 | `demo/orders-report.patch` | The change that automatic review checked, with its two planted bugs |
@@ -33,10 +33,16 @@ Follow the steps in the article, and run the commands from this folder unless a 
 
 ## Order of work
 
-1. Deploy `gitlab-ai-gateway.yaml`, sign in, and activate your licence (Part 1)
-2. Deploy `eks.yaml` and add the three runners: `agents`, `ci`, and `ci-release` (Part 2)
-3. Connect the gateway and both models in the GitLab admin area, then turn on the flows you want (Part 3). `scripts/connect-models.sh` does the connecting for you, but it runs as root on the GitLab machine, not from this folder. Its first lines list what it needs
-4. Push a demo project and start the agents (Part 4)
+Each step ends with something you can check. Move on when it passes.
+
+1. Deploy `gitlab-ai-gateway.yaml` and sign in (Part 1). **Check:** both gateway tests pass
+2. Deploy `eks.yaml`, add the three runners (`agents`, `ci`, and `ci-release`), and pause the starter runner (Part 2). **Check:** all three show as online
+3. Activate your licence or trial. Connect the gateway and both models in the GitLab admin area, then turn on the flows you want (Part 3). `scripts/connect-models.sh` does the connecting for you, but it runs as root on the GitLab machine, not from this folder. Its first lines list what it needs. **Check:** the connection test and GitLab's health check pass
+4. Push `orders-api` and start the pipeline fixer (Part 4). **Check:** the agent's merge request turns the pipeline green
+
+Start with Claude and `orders-api`. Amazon Ergo, Juice Shop, and the sandbox setting can wait until this works.
+
+> **Don't re-run the first `deploy` command on a server you want to keep.** The template picks the newest Ubuntu image, so a later run can replace the GitLab machine and its data. If your home IP address changes, use the command in Part 1 of the article instead.
 
 ## Pipelines and scanners
 
@@ -46,10 +52,12 @@ Each scanner is one `include` line in `.gitlab-ci.yml`. The scanner jobs run on 
 |---|---|---|---|---|
 | SAST | `Jobs/SAST.gitlab-ci.yml` | Yes | Yes | Free. Advanced SAST needs Ultimate |
 | Secret detection | `Jobs/Secret-Detection.gitlab-ci.yml` | Yes | Yes | Free |
-| Dependency scanning | `Jobs/Dependency-Scanning.gitlab-ci.yml` | No | Yes | Ultimate |
+| Dependency scanning | `Jobs/Dependency-Scanning.v2.gitlab-ci.yml` | No | Yes | Ultimate |
 | DAST, which tests the running app | `DAST.gitlab-ci.yml` | No | Yes | Ultimate |
 
 Two variables matter in both projects. `GITLAB_ADVANCED_SAST_ENABLED` turns on Advanced SAST, and `AST_ENABLE_MR_PIPELINES` runs the scanners on merge requests too. Results appear in the pipeline and under **Secure > Vulnerability report**.
+
+The commands below use `HOST`, your GitLab hostname, and `TOKEN`, an access token with the `api` scope. Part 1 of the article sets both.
 
 ### orders-api: tests, SAST and secret detection
 
@@ -58,7 +66,7 @@ Start here. Create the `demo` group (Part 3), then push the folder:
 ```bash
 cp -R demo/orders-api ~/orders-api && cd ~/orders-api
 git init -b main && git add . && git commit -m "Add the orders API and its first pipeline"
-git remote add origin https://$HOST/demo/orders-api.git
+git remote add origin "https://$HOST/demo/orders-api.git"
 git push -u origin main
 ```
 
@@ -83,20 +91,20 @@ rm ~/juice-shop/.gitlab/duo/agent-config.yml.bak
 The pipeline also needs the registry address. Create the project first, set the variable, then push:
 
 ```bash
-GROUP_ID=$(curl -fsS -H "PRIVATE-TOKEN: $TOKEN" https://$HOST/api/v4/groups/demo | jq .id)
-curl -fsS -H "PRIVATE-TOKEN: $TOKEN" https://$HOST/api/v4/projects \
-  -d name=juice-shop -d path=juice-shop -d namespace_id=$GROUP_ID
-curl -fsS -H "PRIVATE-TOKEN: $TOKEN" https://$HOST/api/v4/projects/demo%2Fjuice-shop/variables \
-  -d key=ECR_REPOSITORY -d value=$ECR
+GROUP_ID=$(curl -fsS -H "PRIVATE-TOKEN: $TOKEN" "https://$HOST/api/v4/groups/demo" | jq .id)
+curl -fsS -H "PRIVATE-TOKEN: $TOKEN" "https://$HOST/api/v4/projects" \
+  -d name=juice-shop -d path=juice-shop -d "namespace_id=$GROUP_ID"
+curl -fsS -H "PRIVATE-TOKEN: $TOKEN" "https://$HOST/api/v4/projects/demo%2Fjuice-shop/variables" \
+  -d key=ECR_REPOSITORY -d "value=$ECR"
 
 cd ~/juice-shop
 git init -b main && git add -f . # -f: Juice Shop ships files that its own .gitignore skips
 git commit -m "Juice Shop v20.5.0 with a GitLab pipeline"
-git remote add origin https://$HOST/demo/juice-shop.git
+git remote add origin "https://$HOST/demo/juice-shop.git"
 git push -u origin main
 ```
 
-On `main`, the stages run in this order: tests and scanners, image build and push to Amazon ECR, deploy to the cluster, then DAST against the running app. Merge requests run only the tests and scanners. Wait for the `agent-image` job before you start an agent, because agents run in that image.
+On `main`, the stages run in this order: tests and scanners, image build and push to Amazon ECR, deploy to the cluster, then DAST against the running app. Merge requests run only the tests and scanners. Wait for the `agent-image` job before you start an agent, because agents run in that image. For a real project, pin that image by its digest and protect the default branch, because `agent-config.yml` decides what runs in every agent job.
 
 ## Clean up
 
@@ -125,6 +133,8 @@ With only the article's commands, on stacks that were deleted afterwards:
 
 ## Not tested
 
+- The `v2` dependency scanning template. The Juice Shop runs used the older one, which GitLab has deprecated.
+- The command for a changed IP address. It follows the AWS documentation.
 - A full agent run inside the sandbox. The trial credits were used up.
 - Part 3 and the agents on the rebuilt server, which had no licence. Those runs are from us-east-2.
 - `scripts/connect-models.sh` in its current form. It repeats API calls that worked one by one.
