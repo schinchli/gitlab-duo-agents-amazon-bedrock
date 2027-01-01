@@ -27,7 +27,7 @@ This is not a high availability setup. GitLab, the AI Gateway and the NAT gatewa
 | `demo/juice-shop/` | Pipeline and agent settings to add to a copy of OWASP Juice Shop. Steps below |
 | `diagrams/` | Editable Excalidraw architecture |
 
-Follow the steps in the article, and run the commands from this folder. The stacks bill while they run, so delete them when you finish.
+Follow the steps in the article, and run the commands from this folder unless a step says otherwise. The stacks bill while they run, so delete them when you finish.
 
 > **For learning only.** `demo/orders-api` contains an SQL injection on purpose, the report patch contains two bugs on purpose, and Juice Shop is insecure by design. Don't deploy them anywhere public.
 
@@ -35,12 +35,12 @@ Follow the steps in the article, and run the commands from this folder. The stac
 
 1. Deploy `gitlab-ai-gateway.yaml`, sign in, and activate your licence (Part 1)
 2. Deploy `eks.yaml` and add the three runners: `agents`, `ci`, and `ci-release` (Part 2)
-3. Run `scripts/connect-models.sh` and turn on the flows you want (Part 3)
+3. Connect the gateway and both models in the GitLab admin area, then turn on the flows you want (Part 3). `scripts/connect-models.sh` does the connecting for you, but it runs as root on the GitLab machine, not from this folder. Its first lines list what it needs
 4. Push a demo project and start the agents (Part 4)
 
 ## Pipelines and scanners
 
-Each scanner is one `include` line in `.gitlab-ci.yml`. The jobs run on the `ci` runner.
+Each scanner is one `include` line in `.gitlab-ci.yml`. The scanner jobs run on the `ci` runner.
 
 | Scanner | Template | `orders-api` | `juice-shop` | GitLab tier |
 |---|---|---|---|---|
