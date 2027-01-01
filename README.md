@@ -4,7 +4,15 @@ Companion code for the article "How AI Agents Automate Merge Reviews, Patch Vuln
 
 Two CloudFormation stacks: self-managed GitLab with its own AI Gateway on Amazon EC2, and an Amazon EKS cluster for the runners. The agents use Claude Sonnet 4.6 and Amazon Ergo 1.0 on Amazon Bedrock.
 
-![Architecture](images/gitlab-duo-agent-platform-amazon-bedrock-reference-architecture-1.png)
+![GitLab Duo Agent Platform on AWS: GitLab and the AI Gateway on Amazon EC2, runners on Amazon EKS, and models on Amazon Bedrock](images/gitlab-duo-agent-platform-amazon-bedrock-reference-architecture-1.png)
+
+This is not a high availability setup. GitLab, the AI Gateway and the NAT gateway each run as a single copy. For production, start from [GitLab's reference architectures](https://docs.gitlab.com/administration/reference_architectures/).
+
+## What you need
+
+- An AWS account with access to Claude Sonnet 4.6 and Amazon Ergo 1.0 on Amazon Bedrock
+- A GitLab Ultimate licence or trial, and GitLab Credits for the agent runs
+- The AWS CLI, `kubectl`, `helm`, `jq`, and `git`
 
 ## What is here
 
@@ -16,12 +24,79 @@ Two CloudFormation stacks: self-managed GitLab with its own AI Gateway on Amazon
 | `demo/orders-report.patch` | The change that automatic review checked, with its two planted bugs |
 | `k8s/` | Namespaces, runner settings, the test application |
 | `scripts/connect-models.sh` | Connects GitLab to the gateway and both models |
-| `demo/juice-shop/` | Pipeline and agent settings to add to a copy of OWASP Juice Shop. Replace `ECR_REPOSITORY` in `agent-config.yml` with your `RepositoryUri` output, and set it as a CI/CD variable too |
+| `demo/juice-shop/` | Pipeline and agent settings to add to a copy of OWASP Juice Shop. Steps below |
 | `diagrams/` | Editable Excalidraw architecture |
 
 Follow the steps in the article, and run the commands from this folder. The stacks bill while they run, so delete them when you finish.
 
 > **For learning only.** `demo/orders-api` contains an SQL injection on purpose, the report patch contains two bugs on purpose, and Juice Shop is insecure by design. Don't deploy them anywhere public.
+
+## Order of work
+
+1. Deploy `gitlab-ai-gateway.yaml`, sign in, and activate your licence (Part 1)
+2. Deploy `eks.yaml` and add the three runners: `agents`, `ci`, and `ci-release` (Part 2)
+3. Run `scripts/connect-models.sh` and turn on the flows you want (Part 3)
+4. Push a demo project and start the agents (Part 4)
+
+## Pipelines and scanners
+
+Each scanner is one `include` line in `.gitlab-ci.yml`. The jobs run on the `ci` runner.
+
+| Scanner | Template | `orders-api` | `juice-shop` | GitLab tier |
+|---|---|---|---|---|
+| SAST | `Jobs/SAST.gitlab-ci.yml` | Yes | Yes | Free. Advanced SAST needs Ultimate |
+| Secret detection | `Jobs/Secret-Detection.gitlab-ci.yml` | Yes | Yes | Free |
+| Dependency scanning | `Jobs/Dependency-Scanning.gitlab-ci.yml` | No | Yes | Ultimate |
+| DAST, which tests the running app | `DAST.gitlab-ci.yml` | No | Yes | Ultimate |
+
+Two variables matter in both projects. `GITLAB_ADVANCED_SAST_ENABLED` turns on Advanced SAST, and `AST_ENABLE_MR_PIPELINES` runs the scanners on merge requests too. Results appear in the pipeline and under **Secure > Vulnerability report**.
+
+### orders-api: tests, SAST and secret detection
+
+Start here. Create the `demo` group (Part 3), then push the folder:
+
+```bash
+cp -R demo/orders-api ~/orders-api && cd ~/orders-api
+git init -b main && git add . && git commit -m "Add the orders API and its first pipeline"
+git remote add origin https://$HOST/demo/orders-api.git
+git push -u origin main
+```
+
+The first pipeline fails on purpose. That is the job for the Fix CI/CD Pipeline agent.
+
+### juice-shop: all four scanners, image build and deploy
+
+Run this from the repository folder. It copies Juice Shop v20.5.0 and adds the pipeline, the agent settings, and the instructions for agents:
+
+```bash
+ECR=$(aws cloudformation describe-stacks --stack-name gitlab-dap-eks \
+  --query "Stacks[0].Outputs[?OutputKey=='RepositoryUri'].OutputValue" --output text)
+
+git clone --depth 1 --branch v20.5.0 https://github.com/juice-shop/juice-shop.git ~/juice-shop
+rm -rf ~/juice-shop/.git
+cp -R demo/juice-shop/.gitlab-ci.yml demo/juice-shop/.gitlab ~/juice-shop/
+cat demo/juice-shop/AGENTS-section.md >> ~/juice-shop/AGENTS.md
+sed -i.bak "s|ECR_REPOSITORY|$ECR|" ~/juice-shop/.gitlab/duo/agent-config.yml
+rm ~/juice-shop/.gitlab/duo/agent-config.yml.bak
+```
+
+The pipeline also needs the registry address. Create the project first, set the variable, then push:
+
+```bash
+GROUP_ID=$(curl -fsS -H "PRIVATE-TOKEN: $TOKEN" https://$HOST/api/v4/groups/demo | jq .id)
+curl -fsS -H "PRIVATE-TOKEN: $TOKEN" https://$HOST/api/v4/projects \
+  -d name=juice-shop -d path=juice-shop -d namespace_id=$GROUP_ID
+curl -fsS -H "PRIVATE-TOKEN: $TOKEN" https://$HOST/api/v4/projects/demo%2Fjuice-shop/variables \
+  -d key=ECR_REPOSITORY -d value=$ECR
+
+cd ~/juice-shop
+git init -b main && git add -f . # -f: Juice Shop ships files that its own .gitignore skips
+git commit -m "Juice Shop v20.5.0 with a GitLab pipeline"
+git remote add origin https://$HOST/demo/juice-shop.git
+git push -u origin main
+```
+
+On `main`, the stages run in this order: tests and scanners, image build and push to Amazon ECR, deploy to the cluster, then DAST against the running app. Merge requests run only the tests and scanners. Wait for the `agent-image` job before you start an agent, because agents run in that image.
 
 ## Clean up
 
@@ -54,6 +129,7 @@ With only the article's commands, on stacks that were deleted afterwards:
 - Part 3 and the agents on the rebuilt server, which had no licence. Those runs are from us-east-2.
 - `scripts/connect-models.sh` in its current form. It repeats API calls that worked one by one.
 - The interactive Session Manager step. The same checks ran as root through SSM Run Command.
+- The `juice-shop` steps above as one script. The pipeline ran, but the project was first created by hand.
 - Ergo beyond the connection check and one Developer run, which ended without a merge request
 
 ## Licence
